@@ -52,6 +52,32 @@ def test_stop(active, recorded, expected):
 
 
 @pytest.mark.parametrize(
+    ("active", "past", "expected"),
+    [
+        ({1: 9}, {1: [7, 8]}, _on(1, Session.ENDED)),
+        # A running session goes first when a charger uses an id twice.
+        ({2: 8}, {1: [8]}, _on(2)),
+        ({}, {1: [8], 2: [8]}, Match(Result.AMBIGUOUS, session=Session.ENDED)),
+        ({1: 9}, {1: [7]}, UNKNOWN),
+    ],
+)
+def test_stop_for_an_ended_session(active, past, expected):
+    """A stop for a session that is over is recognised as such."""
+    assert SessionLookup(active=active, past=past).for_stop(8) == expected
+
+
+def test_stop_without_id():
+    """No id is not an id that an idle connector has."""
+    assert SessionLookup(active={1: 0}, recorded={1: 0}).for_stop(0) == UNKNOWN
+
+
+def test_reading_of_an_older_session():
+    """Only the last session that ended can still get readings."""
+    sessions = SessionLookup(ended={1: 9}, past={1: [8, 9]})
+    assert sessions.for_reading(1, 8, closing=False) == UNKNOWN
+
+
+@pytest.mark.parametrize(
     ("known", "expected"),
     [
         ({"active": {1: 7, 2: 8}, "recorded": {1: 7, 2: 8}}, _on(2)),
@@ -72,12 +98,6 @@ def test_remote_stop(known, expected):
     """A remote stop needs an owner without any sign against it."""
     sessions = SessionLookup(**{"connectors": 2} | known)
     assert sessions.for_remote_stop(8, allow_station_id=True) == expected
-
-
-def test_stop_without_id_prefers_no_running_session():
-    """Id 0 matches the idle connector, as before, not the empty running id."""
-    sessions = SessionLookup(connectors=2, active={2: 0}, recorded={1: 0, 2: 7})
-    assert sessions.for_stop(0) == _on(1)
 
 
 def test_remote_stop_station_id_needs_permission():
