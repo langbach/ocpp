@@ -1165,7 +1165,7 @@ async def test_non_numeric_ids_are_inert(hass, frozen_time):
     tx = cp.on_start_transaction(1, "tag", 0).transaction_id
     cp._metrics[(2, csess.transaction_id)].value = "garbage"
 
-    assert cp._live_connectors() == [1]
+    assert cp._sessions().live_connectors() == [1]
     cp._note_transaction_id("garbage")
     assert cp._last_tx_id == tx
 
