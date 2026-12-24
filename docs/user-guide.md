@@ -24,6 +24,19 @@ For chargers with multiple connectors (outlets), the OCPP integration will creat
 
 On OCPP 1.6 chargers, Home Assistant detects how each connector reports energy independently. If one connector reports energy delivered during the session, a second connector can still report a cumulative meter reading. Home Assistant subtracts the starting reading on that second connector to calculate session energy.
 
+When a charger reports `Energy.Active.Import.Register` per phase, Home Assistant adds the phases up only when L1, L2 and L3 arrive together from the same meter location. Any other set of phases is shown as attributes and leaves the total unchanged, including on a meter that only reports two phases. L1 alone counts as the total until that meter location has reported another phase, which Home Assistant remembers until the integration is reloaded. On OCPP 2.0.1, a sum of phases does not update session energy.
+
+If an OCPP 1.6 charger names both an `Inlet` and an `Outlet` meter for the same connector, the energy sensor follows the outlet from the first outlet total that it shows, unless that total is zero or less than half of the highest total seen before. Energy readings from other meter locations are then ignored until the integration is reloaded, because alternating between meters would add false consumption to the statistics.
+
+During an active OCPP 1.6 transaction, Home Assistant ignores an older periodic import total if it does not advance the reading for that connector and meter location. This applies when the timestamp includes a time zone and the group contains a single, unphased import register. Empty, malformed, negative and non-finite periodic totals in such a group are ignored. An explicit zero remains valid. Other measurements in the group are still processed. After a first reading with a usable timestamp, a total can also rise while the charger's clock moves back or has no usable time. Lower totals are ignored until a later reading reaches the highest total. A boot notification clears the ordering history, unless Home Assistant asked for it: an accepted request covers one notification, on the same connection and within the response timeout. If a reading arrives before the charger has answered the request, the order starts over from that reading.
+
+### Sessions ending while Home Assistant is offline
+
+On a single-connector OCPP 1.6 charger, a queued `StopTransaction` can arrive
+before the first meter reading after a restart. Home Assistant can close the
+matching saved transaction immediately. It can calculate the final session
+energy from the stop reading if it saved the starting meter reading.
+
 ## Removing a charge point
 
 If you decommission a charger — or it was added by mistake — you can remove its device from Home Assistant: **Settings → Devices**, select the charger's device, open the menu (⋮) and choose **Delete**.

@@ -2,10 +2,13 @@
 
 import asyncio
 from collections.abc import Callable
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, UTC
+from decimal import Decimal, InvalidOperation
 import hashlib
 import logging
 import math
+import re
 
 import time
 
@@ -158,6 +161,28 @@ def _allowed_charging_rate_units(units_resp: str | None) -> tuple[bool, bool]:
     return supports_amps, supports_watts
 
 
+@dataclass(frozen=True)
+class _Register:
+    """Latest timestamp and accepted periodic total for one connector and meter location."""
+
+    transaction_id: int
+    stamp: tuple[datetime, str]
+    kwh: Decimal
+    # The total was read after stamp, but at a time that cannot be compared
+    ahead: bool = False
+
+
+@dataclass(eq=False)
+class _BootRequest:
+    """A boot notification that was asked for on the current connection."""
+
+    # Set when the charger accepts: the time until which a report is expected
+    deadline: float | None = None
+    reported: bool = False
+    # The register order when an unanswered request's report arrived
+    registers: dict[int, dict[str, _Register]] = field(default_factory=dict)
+
+
 class ChargePoint(cp):
     """Server side representation of a charger."""
 
@@ -183,6 +208,10 @@ class ChargePoint(cp):
         )
         self._send_checks: dict[asyncio.Task | None, Callable[[], None]] = {}
         self._session_tokens: dict[int, object] = {}
+        self._periodic_registers: dict[int, dict[str, _Register]] = {}
+        self._boot_requests: list[_BootRequest] = []
+        # One at a time, so that a report before the answer has a single owner
+        self._boot_request_lock = asyncio.Lock()
         self._active_tx: dict[int, int] = {}  # connector_id -> transaction_id
         self._ended_tx: dict[int, int] = {}  # connector_id -> last stopped tx
         # Transaction identity and timing (#2123). The id was int(time.time())
@@ -202,6 +231,7 @@ class ChargePoint(cp):
         # or the persisted one restored for that same transaction. Only these
         # are stored; a fallback from HA or a sample may be another session's.
         self._confirmed_meter_start: dict[int, int] = {}
+        self._recovery_reference_kwh: float | None = None
         # Payloads of StopTransactions that could not be attributed yet, each
         # with the held connectors it could belong to. One is applied only when
         # a settled connector is its sole possible owner; otherwise the final
@@ -360,6 +390,7 @@ class ChargePoint(cp):
     def _reset_energy_mode(self, connector_id: int) -> None:
         """Forget only the mode inferred from this connector's previous baseline."""
         self._session_energy_sources.discard(connector_id)
+        self._periodic_registers.pop(connector_id, None)
 
     def _restore_meter_start(self, connector_id: int, transaction_id: int) -> None:
         """Give a transaction the meter start persisted for it, if any.
@@ -372,6 +403,7 @@ class ChargePoint(cp):
             return
         metric = self._metrics[(connector_id, csess.meter_start)]
         metric.value = meter_start
+        self._note_register_total(connector_id, meter_start)
         metric.unit = HA_ENERGY_UNIT
         self._confirmed_meter_start[connector_id] = tx
         self._persisted_meter_start.pop(connector_id, None)
@@ -433,6 +465,18 @@ class ChargePoint(cp):
                 live.add(conn)
         return sorted(live)
 
+    def _matches_saved_stop(self, connector_id: int, tx: int) -> bool:
+        """Match a single saved transaction before connector discovery completes."""
+        saved = self._persisted_tx.get(connector_id)
+        return bool(
+            connector_id == 1
+            and self.num_connectors == self.settings.num_connectors == 1
+            and len(self._persisted_tx) == 1
+            and tx > 0
+            and saved
+            and saved[0] == tx
+        )
+
     def _resolve_stop_connector(self, transaction_id: int) -> int | None:
         """Find the connector a StopTransaction belongs to, or None if unsure.
 
@@ -480,6 +524,7 @@ class ChargePoint(cp):
         self._session_tokens[connector_id] = object()
         self._ended_tx[connector_id] = int(transaction_id or 0)
         self._active_tx[connector_id] = 0
+        self._periodic_registers.pop(connector_id, None)
         persisted_ms = self._persisted_meter_start.get(connector_id)
         if persisted_ms is not None and persisted_ms[0] <= int(transaction_id or 0):
             # One for a later transaction is kept: HA can be a session behind,
@@ -906,14 +951,73 @@ class ChargePoint(cp):
     async def trigger_boot_notification(self):
         """Trigger a boot notification."""
         req = call.TriggerMessage(requested_message=MessageTrigger.boot_notification)
-        resp = await self.call(req)
-        if resp.status == TriggerMessageStatus.accepted:
+        request = _BootRequest()
+        connection = self._connection
+        self._expected_boot()
+
+        def mark_sent():
+            # A boot before this point cannot answer the request.
+            if self._connection is not connection:
+                raise HomeAssistantError(
+                    "Charger connection changed during boot request"
+                )
+            self._boot_requests.append(request)
+
+        async with self._boot_request_lock:
+            task = asyncio.current_task()
+            self._send_checks[task] = mark_sent
+            accepted = False
+            try:
+                resp = await self.call(req)
+                if self._connection is not connection:
+                    return False
+                status = getattr(resp, "status", None)
+                accepted = status == TriggerMessageStatus.accepted
+                if not accepted:
+                    _LOGGER.warning("Failed with response: %s", status)
+                return accepted
+            finally:
+                del self._send_checks[task]
+                if self._connection is connection:
+                    self._settle_boot_request(request, accepted)
+
+    def _settle_boot_request(self, request: _BootRequest, accepted: bool) -> None:
+        """Apply the charger's answer, also to a report that came before it."""
+        if request in self._boot_requests:
+            self._boot_requests.remove(request)
+        if accepted and not request.reported:
+            self._boot_requests.append(request)
+            request.deadline = self.hass.loop.time() + self._response_timeout
             self.triggered_boot_notification = True
-            return True
-        else:
+        elif accepted:
+            # Not a reboot. Go on from the old order where nothing was read since.
+            for connector_id, registers in request.registers.items():
+                since = self._periodic_registers.get(connector_id, {})
+                self._periodic_registers[connector_id] = registers | since
+        elif request.reported:
+            self._report_reboot()
+
+    def _expected_boot(self) -> _BootRequest | None:
+        """Return the oldest request that a boot notification can answer."""
+        now = self.hass.loop.time()
+        self._boot_requests = [
+            request
+            for request in self._boot_requests
+            if request.deadline is None or now <= request.deadline
+        ]
+        waiting = [request for request in self._boot_requests if not request.reported]
+        if not any(request.deadline is not None for request in waiting):
             self.triggered_boot_notification = False
-            _LOGGER.warning("Failed with response: %s", resp.status)
-            return False
+        return waiting[0] if waiting else None
+
+    def _reset_protocol_generation_state(self) -> None:
+        """Forget boot requests that were sent on the previous connection."""
+        rebooted = [request for request in self._boot_requests if request.reported]
+        self._boot_requests.clear()
+        self.triggered_boot_notification = False
+        if rebooted:
+            # The answer that would have explained the report is lost.
+            self.hass.async_create_task(self.notify_ha(f"Charger {self.id} rebooted"))
 
     async def trigger_status_notification(self):
         """Trigger status notifications for all connectors."""
@@ -957,6 +1061,9 @@ class ChargePoint(cp):
         if trig is None:
             _LOGGER.warning("Unsupported TriggerMessage: %s", requested_message)
             return False
+
+        if trig == MessageTrigger.boot_notification:
+            return await self.trigger_boot_notification()
 
         req = call.TriggerMessage(requested_message=trig)
         resp = await self.call(req)
@@ -1900,6 +2007,96 @@ class ChargePoint(cp):
             boot_info.get(om.firmware_version.name, None),
         )
 
+    @staticmethod
+    def _register_time(timestamp):
+        """Compare instants across offsets, retaining digits beyond microseconds."""
+        if not isinstance(timestamp, str):
+            return None
+        match = re.fullmatch(
+            r"[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt][0-9]{2}:[0-9]{2}:[0-9]{2}"
+            r"(?:[.]([0-9]+))?(?:[Zz]|[+-][0-9]{2}:[0-5][0-9])",
+            timestamp,
+        )
+        if not match:
+            return None
+        try:
+            stamp = datetime.fromisoformat(timestamp.upper())
+        except ValueError:
+            return None
+        return stamp, (match[1] or "")[6:].rstrip("0")
+
+    def _periodic_kwh(self, value, sample):
+        """Keep exact register order only for totals the sensor can represent."""
+        # The generic parser falls back to zero for malformed input. Limit
+        # wire values to decimal notation understood by both float and Decimal.
+        if not isinstance(value, str) or not re.fullmatch(
+            r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?",
+            value.strip(" \t\r\n"),
+        ):
+            return None
+        measured = self.get_energy_kwh(sample)
+        if not math.isfinite(measured * 1000):
+            return None
+        try:
+            kwh = Decimal(value)
+            if not kwh.is_finite() or kwh < 0 or (kwh and measured == 0):
+                return None
+            if sample.unit != "kWh" and kwh:
+                sign, digits, exponent = kwh.as_tuple()
+                kwh = Decimal((sign, digits, int(exponent) - 3))
+            return kwh
+        except InvalidOperation:
+            return None
+
+    def _select_register(
+        self, registers, transaction_id, bucket, readings, stamp
+    ) -> None:
+        """Filter unusable or delayed periodic totals from a live session."""
+        # Selecting a different energy sample after removing the winner could
+        # promote a phase or a clock sample. Leave mixed groups unchanged.
+        indices = [
+            i
+            for i, reading in enumerate(readings)
+            if reading.measurand in (None, DEFAULT_MEASURAND)
+        ]
+        if len(indices) != 1:
+            return
+        index = indices[0]
+        sample = readings[index]
+        raw = bucket[om.sampled_value.name][index]
+        location = raw.get(om.location, "Outlet")
+        if (
+            sample.phase is not None
+            or sample.context not in (None, ReadingContext.sample_periodic.value)
+            or location not in ("Outlet", "Inlet", "Body", "Cable", "EV")
+            or raw.get("format", "Raw") != "Raw"
+        ):
+            return
+        kwh = self._periodic_kwh(raw.get(om.value), sample)
+        if kwh is None:
+            readings.pop(index)
+            return
+        if sample.unit not in (None, "Wh", "kWh"):
+            return
+        previous = registers.get(location)
+        if previous is None or previous.transaction_id != transaction_id:
+            if stamp is not None:
+                registers[location] = _Register(transaction_id, stamp, kwh)
+        elif stamp is not None and stamp > previous.stamp:
+            # After a clock change, a queued total can have a later timestamp.
+            if previous.ahead and kwh < previous.kwh:
+                readings.pop(index)
+            else:
+                registers[location] = _Register(transaction_id, stamp, kwh)
+        elif kwh > previous.kwh:
+            # Accept the advance without reopening the replay window.
+            ahead = previous.ahead or stamp != previous.stamp
+            registers[location] = replace(previous, kwh=kwh, ahead=ahead)
+        elif previous.ahead or (stamp is not None and stamp < previous.stamp):
+            readings.pop(index)
+        elif stamp is not None:
+            registers[location] = replace(previous, kwh=kwh)
+
     @on(Action.meter_values)
     def on_meter_values(self, connector_id: int, meter_value: dict, **kwargs):
         """Request handler for MeterValues Calls (multi-connector aware)."""
@@ -1916,6 +2113,14 @@ class ChargePoint(cp):
             # running session's id; adopting it would record that id on two
             # connectors, and the StopTransaction could then not be attributed.
             transaction_id = 0
+        # Our allocated IDs increase. Once the saved session has ended,
+        # an older queued reading cannot be the first sighting of a new one.
+        ended = self._ended_tx.get(connector_id, 0)
+        saved_ended = self._matches_saved_stop(connector_id, ended)
+        if 0 < transaction_id < ended and (
+            saved_ended or self._matches_saved_stop(connector_id, transaction_id)
+        ):
+            return call_result.MeterValues()
         tx_has_id: bool = transaction_id not in (None, 0)
         tx_end_context = any(
             sampled_value.get(om.context) == ReadingContext.transaction_end.value
@@ -1937,7 +2142,7 @@ class ChargePoint(cp):
             # A later transaction is running: the persisted baseline is stale.
             self._persisted_meter_start.pop(connector_id, None)
 
-        if self._metrics[ms_key].value is None:
+        if self._metrics[ms_key].value is None and not saved_ended:
             value = self.get_ha_metric(csess.meter_start, connector_id)
             if value is None:
                 m = self._metrics.get((connector_id, DEFAULT_MEASURAND))
@@ -2041,6 +2246,12 @@ class ChargePoint(cp):
 
         # Self-heal after restart: adopt incoming txId if we have none recorded yet
         if transaction_id and not tx_ended and (recorded_tx == 0 and active_tx == 0):
+            if saved_ended:
+                # The first energy sample of a successor establishes its own
+                # baseline, even if other telemetry arrives before it.
+                self._metrics[ms_key].value = None
+                self._metrics[(connector_id, csess.session_energy)].value = 0.0
+                self._reset_energy_mode(connector_id)
             self._metrics[tx_key].value = transaction_id
             self._active_tx[connector_id] = transaction_id
             active_tx = transaction_id
@@ -2089,23 +2300,41 @@ class ChargePoint(cp):
                 active_tx,
             )
 
+        def is_register(sample):
+            return (sample.get(om.measurand) or DEFAULT_MEASURAND) == DEFAULT_MEASURAND
+
+        reports_phases = any(
+            sample.get(om.phase) and is_register(sample)
+            for bucket in meter_value
+            for sample in bucket.get(om.sampled_value.name, [])
+        )
         meter_values: list[list[MeasurandValue]] = []
+        # Stage ordering changes until the whole batch has been processed.
+        registers = self._periodic_registers.get(connector_id, {}).copy()
         for bucket in meter_value:
             measurands: list[MeasurandValue] = []
             for sampled_value in bucket.get(om.sampled_value.name, []):
                 measurand = sampled_value.get(om.measurand, None)
                 value = sampled_value.get(om.value, None)
-                # Where an empty string is supplied convert to 0
+                phase = sampled_value.get(om.phase, None)
+                # Where an empty string is supplied convert to 0, except for an
+                # energy register reported by phase: 0 would reset the total or
+                # complete a phase sum.
                 try:
                     value = float(value)
                 except (ValueError, TypeError):
-                    value = 0.0
+                    invalid = reports_phases and is_register(sampled_value)
+                    value = float("nan") if invalid else 0.0
                 unit = sampled_value.get(om.unit, None)
-                phase = sampled_value.get(om.phase, None)
                 location = sampled_value.get(om.location, None)
                 context = sampled_value.get(om.context, None)
                 measurands.append(
                     MeasurandValue(measurand, value, phase, unit, context, location)
+                )
+            if transaction_matches and not tx_ended:
+                stamp = self._register_time(bucket.get("timestamp"))
+                self._select_register(
+                    registers, transaction_id, bucket, measurands, stamp
                 )
             meter_values.append(measurands)
 
@@ -2118,9 +2347,24 @@ class ChargePoint(cp):
         else:
             running = any(tx for tx in self._active_tx.values())
         in_session = transaction_matches or bool(transaction_id) or running
-        self.process_measurands(
-            meter_values, transaction_matches, connector_id, in_session=in_session
+        first_after_stop = (
+            saved_ended
+            and transaction_matches
+            and not tx_ended
+            and self._metrics[ms_key].value is None
         )
+        self.process_measurands(
+            meter_values,
+            transaction_matches,
+            connector_id,
+            in_session=in_session,
+            recovery_reference_kwh=(
+                self._recovery_reference_kwh if first_after_stop else None
+            ),
+        )
+
+        if registers and transaction_matches and not tx_ended:
+            self._periodic_registers[connector_id] = registers
 
         # The closing values are the last thing a charger sends for a session and
         # they still carry the final current and power, so they would otherwise
@@ -2164,7 +2408,21 @@ class ChargePoint(cp):
 
         self._ensure_tx_store_loaded()
         self.hass.async_create_task(self.async_update_device_info_v16(kwargs))
+        request = self._expected_boot()
+        if request is not None:
+            self.triggered_boot_notification = True
+        if request is not None and request.deadline is not None:
+            self._boot_requests.remove(request)
+        elif request is not None:
+            # It was a reboot unless the charger accepts the request.
+            request.reported = True
+            request.registers, self._periodic_registers = self._periodic_registers, {}
+        else:
+            self._periodic_registers.clear()
+            for pending in self._boot_requests:
+                pending.registers = {}
         self._register_boot_notification()
+        self._expected_boot()
         return resp
 
     @on(Action.status_notification)
@@ -2278,6 +2536,7 @@ class ChargePoint(cp):
                 meter_start_kwh = 0.0
             self._metrics[(connector_id, csess.meter_start)].value = meter_start_kwh
             self._metrics[(connector_id, csess.meter_start)].unit = HA_ENERGY_UNIT
+            self._note_register_total(connector_id, meter_start_kwh)
             self._confirmed_meter_start[connector_id] = int(tx_id)
             self._reset_energy_mode(connector_id)
 
@@ -2306,7 +2565,39 @@ class ChargePoint(cp):
         """Stop the current transaction (multi-connector)."""
 
         self._ensure_tx_store_loaded()
-        conn = self._resolve_stop_connector(transaction_id)
+        tx = int(transaction_id or 0)
+        if self._matches_saved_stop(1, tx):
+            # A queued stop can precede the first MeterValues after HA restarts.
+            # Use the store only for this exact stop, without making it live.
+            current = self._active_tx.get(1) or self._metric_transaction(1)
+            if not current and self._metrics[(1, csess.transaction_id)].value is None:
+                try:
+                    current = int(self.get_ha_metric(csess.transaction_id, 1) or 0)
+                except (TypeError, ValueError):
+                    current = 0
+            # The store may lag HA. A retry must also never fall through to
+            # the only-live-connector fallback after a replacement start.
+            if current > tx or self._ended_tx.get(1, 0) >= tx:
+                return call_result.StopTransaction(
+                    id_tag_info={om.status: AuthorizationStatus.accepted.value}
+                )
+            # Either endpoint can be session-relative. Use the higher
+            # confirmed reading only for detection, never as the next start.
+            self._restore_meter_start(1, tx)
+            start = (
+                self._session_meter_start(1)
+                if self._confirmed_meter_start.get(1) == tx
+                else None
+            )
+            stop = (
+                meter_stop / 1000
+                if type(meter_stop) is int and 0 < meter_stop <= 2**63 - 1
+                else None
+            )
+            self._recovery_reference_kwh = max(start or 0, stop or 0) or None
+            conn = 1
+        else:
+            conn = self._resolve_stop_connector(tx)
         if conn is None:
             # Guessing here used to reset connector 1, ending a session that
             # may still be running and filing another connector's energy
