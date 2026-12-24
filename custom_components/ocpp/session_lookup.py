@@ -5,7 +5,7 @@ snapshot of what it knows, asks one question, and decides itself what to do with
 an answer that is not a match.
 """
 
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass, field
 from enum import Enum
 
@@ -19,7 +19,7 @@ class Result(Enum):
 
 
 class Session(Enum):
-    """Which session on its connector a matched meter reading belongs to."""
+    """Which session on its connector a message belongs to."""
 
     RUNNING = "running"
     NEW = "new"
@@ -51,6 +51,8 @@ class SessionLookup:
     recorded: Mapping[int, int] = field(default_factory=dict)
     # The last transaction seen to stop.
     ended: Mapping[int, int] = field(default_factory=dict)
+    # Recent transactions known to be over, the last one included.
+    past: Mapping[int, Collection[int]] = field(default_factory=dict)
     # The transactions that were running when the store was last written.
     saved: Mapping[int, int] = field(default_factory=dict)
     # Connectors whose session may or may not have ended.
@@ -80,7 +82,13 @@ class SessionLookup:
         )
 
     def for_stop(self, tx: int) -> Match:
-        """Find the connector whose transaction a StopTransaction names."""
+        """Find the connector whose transaction a StopTransaction names.
+
+        A session that is over is an answer too (`Session.ENDED`), also when
+        several had the id: such a stop must never affect another session.
+        """
+        if not tx:
+            return UNKNOWN
         for owners in (
             [c for c, active in self.active.items() if active and active == tx],
             [c for c in self._numbered() if self.recorded.get(c, 0) == tx],
@@ -89,6 +97,11 @@ class SessionLookup:
                 return Match(Result.MATCHED, owners[0])
             if owners:
                 return AMBIGUOUS
+        over = [c for c, ids in self.past.items() if tx in ids]
+        if len(over) == 1:
+            return Match(Result.MATCHED, over[0], Session.ENDED)
+        if over:
+            return Match(Result.AMBIGUOUS, session=Session.ENDED)
         return UNKNOWN
 
     def for_remote_stop(self, tx: int, *, allow_station_id: bool) -> Match:
@@ -146,7 +159,8 @@ class SessionLookup:
         leaves that field optional, so fall back to the id of the transaction
         last seen to stop on this connector. The context speaks only for the id
         it comes with: closing values for some other transaction, arriving while
-        one is known on this connector, end nothing here.
+        one is known on this connector, end nothing here. Readings of a session
+        before the last one are too old to say anything.
         """
         active = self.active.get(connector, 0)
         recorded = self.recorded.get(connector, 0)
@@ -158,7 +172,7 @@ class SessionLookup:
             session = Session.ENDED
         elif tx == active:
             session = Session.RUNNING
-        elif not active and not recorded:
+        elif not active and not recorded and tx not in self.past.get(connector, ()):
             session = Session.NEW
         else:
             return UNKNOWN

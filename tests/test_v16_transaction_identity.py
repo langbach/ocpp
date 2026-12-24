@@ -217,14 +217,17 @@ async def test_known_stop_ends_only_its_connector(hass, frozen_time):
     assert cp._tx_indeterminate == set()
 
 
-async def test_unknown_stop_resolves_to_the_only_live_connector(hass, frozen_time):
-    """One transaction running: an unrecorded stop id can only be for it."""
+async def test_unknown_stop_waits_with_one_live_connector(hass, frozen_time):
+    """One transaction running: the charger's status decides if it ended."""
     cp = _mk_cp(hass)
     await _settle(hass, cp)
     cp._active_tx[2] = 4242  # adopted from the charger, not our allocation
     cp._metrics[(2, csess.transaction_id)].value = 4242
 
     cp.on_stop_transaction(meter_stop=5000, timestamp=None, transaction_id=9999)
+    assert cp._active_tx[2] == 4242
+    assert cp._tx_indeterminate == {2}
+    cp.on_status_notification(2, "NoError", ChargePointStatus.available.value)
     await hass.async_block_till_done()
 
     assert cp._active_tx[2] == 0
